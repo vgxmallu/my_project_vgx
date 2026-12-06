@@ -2,13 +2,17 @@ import asyncio
 import hashlib
 import os
 import re
+import shutil
 import time
 from pathlib import Path
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery, Message
 from pyrogram.errors import MessageNotModified
 import yt_dlp
+from config import Config
 from vgx import app
+
+
 
 # ==========================================
 # ⚙️ CONFIG & SESSION CACHE
@@ -16,12 +20,25 @@ from vgx import app
 DOWNLOAD_DIR = Path("./downloads/ytdlp")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
+FFMPEG_LOCATION = (
+    getattr(Config, "FFMPEG_LOCATION", None) or os.getenv("FFMPEG_LOCATION", "")
+).strip()
+
 URL_PATTERN = re.compile(r"https?://[^\s<>\"']+")
 
 # Short-lived in-memory URL store so callback_data stays well within Telegram's 64-byte limit
 # Key: short_id (10 chars) -> {"url": str, "title": str, "duration": int, "created_at": float}
 _url_sessions: dict[str, dict] = {}
 SESSION_TTL_SECONDS = 3600
+
+
+def ffmpeg_available() -> bool:
+    if FFMPEG_LOCATION:
+        target = Path(FFMPEG_LOCATION)
+        if target.is_dir():
+            return (target / "ffmpeg").exists() or (target / "ffmpeg.exe").exists()
+        return target.exists()
+    return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 
 
 def register_url_session(url: str, title: str = "Media", duration: int = 0) -> str:
@@ -68,6 +85,9 @@ def _extract_info_sync(url: str) -> dict:
         "skip_download": True,
         "noplaylist": True,
     }
+    if FFMPEG_LOCATION:
+        ydl_opts["ffmpeg_location"] = FFMPEG_LOCATION
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
         return ydl.sanitize_info(info)
@@ -223,6 +243,9 @@ def _download_media_sync(url: str, preset: str, out_prefix: str) -> tuple[str, s
         }
         kind = "video"
 
+    if FFMPEG_LOCATION:
+        ydl_opts["ffmpeg_location"] = FFMPEG_LOCATION
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
         filepath = None
@@ -279,7 +302,8 @@ async def cmd_ytdl(client: Client, message: Message):
     info["_heights"] = get_available_heights(info)
     _url_sessions[sid]["info"] = info
 
-    card_text = render_media_card(info, mode="main")
+    ff_note = "" if ffmpeg_available() else "\n⚠️ *Note: `ffmpeg` not detected; MP3/merged MP4 may fail without it.*"
+    card_text = render_media_card(info, mode="main", status_note=ff_note)
     kb = build_format_keyboard(sid, info["_heights"], mode="main")
     await status_msg.edit_text(card_text, reply_markup=kb)
 
@@ -317,6 +341,12 @@ async def ytdl_callback_router(client: Client, query: CallbackQuery):
 
     if action == "dl":
         preset = extra
+        if not ffmpeg_available() and (preset.startswith("a") or preset == "vbest"):
+            return await query.answer(
+                "⚠️ ffmpeg/ffprobe not found. Install ffmpeg or set FFMPEG_LOCATION.",
+                show_alert=True,
+            )
+
         await query.answer("⬇️ Starting download...", show_alert=False)
 
         processing_text = render_media_card(
